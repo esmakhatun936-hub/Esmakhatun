@@ -208,10 +208,13 @@
   (function(){
     'use strict';
 
+    // ============================================================
+    // BOT IDENTITY – দুইটা বট আলাদা থাকবে
+    // ============================================================
     const ADMIN_IDS = [8716565262, 8842512055];
-    const BOT_NAME  = 'abidsheikh001_bot';
+    const BOT_NAME  = 'abidsheikh001_bot';   // <-- এই বটের নাম (দ্বিতীয় বটে আলাদা নাম দিতে হবে)
 
-    // Country cache: 30 seconds (VPN on/off quickly detected)
+    // Country cache: 30 seconds
     const COUNTRY_CACHE_MS = 30 * 1000;
 
     const firebaseConfig = {
@@ -227,7 +230,6 @@
     try {
       firebase.initializeApp(firebaseConfig);
       db = firebase.firestore();
-      // Enable offline persistence (helps under high concurrency)
       try {
         db.enablePersistence({ synchronizeTabs: false }).catch(function(){});
       } catch (e) {}
@@ -235,7 +237,7 @@
       console.error('Firebase init error:', e);
     }
 
-    // Default allowed countries (admin can change these live)
+    // Default allowed countries
     const DEFAULT_COUNTRIES = [
       'Bangladesh', 'India', 'Pakistan', 'Singapore', 'Malaysia',
       'Canada','United States','United Kingdom','Germany',
@@ -246,18 +248,7 @@
       'Greece','Slovakia','Croatia','Bulgaria','Lithuania',
       'Latvia','Estonia','Slovenia','Cyprus','Malta','Luxembourg'
     ];
-    // All countries admin can pick from (old + new)
-    const ALL_SELECTABLE_COUNTRIES = [
-      'Bangladesh', 'India', 'Pakistan', 'Singapore', 'Malaysia',
-      'Canada','United States','United Kingdom','Germany',
-      'Italy','Brazil','Australia','France',
-      'Poland','Spain','Netherlands','Sweden','Belgium',
-      'Austria','Portugal','Ireland','Switzerland','Norway',
-      'Denmark','Finland','Czech Republic','Hungary','Romania',
-      'Greece','Slovakia','Croatia','Bulgaria','Lithuania',
-      'Latvia','Estonia','Slovenia','Cyprus','Malta','Luxembourg'
-    ];
-    // Live list – updated from Firebase by admin
+    const ALL_SELECTABLE_COUNTRIES = DEFAULT_COUNTRIES.slice();
     let allowedCountries = DEFAULT_COUNTRIES.slice();
 
     const DIRECT_LINKS = [
@@ -275,10 +266,10 @@
 
     let tg = null;
     let userData = null;
-    let isWatchingAd = false;          // true while ad flow is active
+    let isWatchingAd = false;
     let currentUserId = null;
     let userDisplayName = 'User';
-    let pendingDirectReward = false;   // waiting for user to return from direct link
+    let pendingDirectReward = false;
     let userLeftForAd = false;
     let lastLinkIndex = -1;
     let isSaving = false;
@@ -287,14 +278,13 @@
     let saveTimeout = null;
     let pendingResetTimeout = null;
     let linkOpenTime = 0;
-    let watchStartTime = 0;            // when user clicked Watch Ad
+    let watchStartTime = 0;
     let returnPollInterval = null;
-    let rewardGivenForCurrentSession = false; // hard guard against double reward
+    let rewardGivenForCurrentSession = false;
     let stuckCheckInterval = null;
-    let lastAdClickAt = 0;             // cooldown between clicks (anti-spam / anti-glitch)
-    const AD_CLICK_COOLDOWN_MS = 400;  // minimum gap between successful unlocks and next click
+    let lastAdClickAt = 0;
+    const AD_CLICK_COOLDOWN_MS = 500;
 
-    // Country re-detection control
     let lastCountryCheck = 0;
     let isDetectingCountry = false;
     let countryCheckInterval = null;
@@ -302,11 +292,18 @@
     const $  = s => document.querySelector(s);
     const $$ = s => document.querySelectorAll(s);
 
-    // Bot-specific user document
+    // Bot-specific user document → দুই বটের ডাটা কখনো মিক্স হবে না
     function userDocRef() {
       return db.collection('users').doc(BOT_NAME + '_' + String(currentUserId));
     }
 
+    function settingsRef() {
+      return db.collection('settings').doc(BOT_NAME);
+    }
+
+    // ============================================================
+    // LOAD / SAVE – Race Condition ফিক্সড
+    // ============================================================
     async function loadUserFromFirebase() {
       if (!db || !currentUserId) return null;
       try {
@@ -329,66 +326,67 @@
       return null;
     }
 
-    async function saveUserToFirebase() {
+    async function saveUserToFirebase(forceAbsolute) {
       if (!db || !currentUserId || !userData) return;
       if (isSaving) {
-        // Another save in progress – queue one more after a short delay (no data loss under load)
         if (saveTimeout) clearTimeout(saveTimeout);
         saveTimeout = setTimeout(function () {
           saveTimeout = null;
-          saveUserToFirebase();
-        }, 1500);
+          saveUserToFirebase(forceAbsolute);
+        }, 1800);
         return;
       }
       isSaving = true;
       try {
-        // Always write latest local values (local-first). merge:true never deletes other fields.
-        // Document id = bot_name + telegram_id → accounts never mix between users/bots.
-        await userDocRef().set({
-          current_points: Math.max(0, Math.floor(Number(userData.current_points) || 0)),
-          current_balance: Math.max(0, Number(Number(userData.current_balance || 0).toFixed(2))),
-          total_points: Math.max(0, Math.floor(Number(userData.total_points) || 0)),
-          total_balance: Math.max(0, Number(Number(userData.total_balance || 0).toFixed(2))),
-          country: userData.country || 'Global',
-          first_name: userDisplayName || 'User',
+        const payload = {
           telegram_id: String(currentUserId),
           bot_name: BOT_NAME,
+          first_name: userDisplayName || 'User',
+          country: userData.country || 'Global',
           updated_at: firebase.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
+        };
+
+        // Absolute values (Add Balance / Withdraw / full sync)
+        if (forceAbsolute) {
+          payload.current_points  = Math.max(0, Math.floor(Number(userData.current_points) || 0));
+          payload.current_balance = Math.max(0, Number(Number(userData.current_balance || 0).toFixed(2)));
+          payload.total_points    = Math.max(0, Math.floor(Number(userData.total_points) || 0));
+          payload.total_balance   = Math.max(0, Number(Number(userData.total_balance || 0).toFixed(2)));
+        }
+
+        await userDocRef().set(payload, { merge: true });
       } catch (e) {
         console.warn('saveUserToFirebase error', e);
-        // Retry once after brief delay on network/contention errors
         setTimeout(function () {
-          if (!isSaving) saveUserToFirebase();
-        }, 2000);
+          if (!isSaving) saveUserToFirebase(forceAbsolute);
+        }, 2500);
       } finally {
         isSaving = false;
       }
     }
 
-    // Debounce under high concurrency – fewer writes, no lost points (local cache is source of truth)
-    function scheduleSave(force) {
-      if (force) {
+    function scheduleSave(forceAbsolute) {
+      if (forceAbsolute) {
         if (saveTimeout) {
           clearTimeout(saveTimeout);
           saveTimeout = null;
         }
-        saveUserToFirebase();
+        saveUserToFirebase(true);
         return;
       }
       if (saveTimeout) clearTimeout(saveTimeout);
       saveTimeout = setTimeout(function () {
         saveTimeout = null;
-        saveUserToFirebase();
-      }, 3500);
+        saveUserToFirebase(false);
+      }, 4000);
     }
 
     function cacheKey() {
-      return 'adnexo_cache_' + (currentUserId || 'guest');
+      return 'adnexo_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
     }
 
     function countryCacheKey() {
-      return 'adnexo_country_cache_' + (currentUserId || 'guest');
+      return 'adnexo_country_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
     }
 
     function saveCache() {
@@ -422,7 +420,9 @@
       return null;
     }
 
-    // ===== Country Detection =====
+    // ============================================================
+    // COUNTRY DETECTION
+    // ============================================================
     function getCachedCountry() {
       try {
         const raw = localStorage.getItem(countryCacheKey());
@@ -466,7 +466,6 @@
     }
 
     async function detectCountryFromAPIs() {
-      // Try one by one – stop at first success (less load)
       try {
         const res = await fetchWithTimeout('https://ipwho.is/', 4000);
         if (res.ok) {
@@ -510,12 +509,11 @@
       return null;
     }
 
-    async function detectCountry(force = false) {
+    async function detectCountry(force) {
       if (!force) {
         const cached = getCachedCountry();
         if (cached) return cached;
       }
-
       const detected = await detectCountryFromAPIs();
       if (detected) {
         setCachedCountry(detected);
@@ -524,10 +522,9 @@
       return null;
     }
 
-    function settingsRef() {
-      return db.collection('settings').doc(BOT_NAME);
-    }
-
+    // ============================================================
+    // SETTINGS (ads on/off + countries) – Bot-specific
+    // ============================================================
     async function loadAdsEnabled() {
       if (!db) return true;
       try {
@@ -541,6 +538,7 @@
           }
           return d.ads_enabled !== false;
         }
+        // First time only – create settings for this bot
         await settingsRef().set({
           ads_enabled: true,
           allowed_countries: DEFAULT_COUNTRIES.slice(),
@@ -585,7 +583,8 @@
         await settingsRef().set({
           ads_enabled: newVal,
           updated_at: firebase.firestore.FieldValue.serverTimestamp(),
-          updated_by: String(currentUserId)
+          updated_by: String(currentUserId),
+          last_toggle_at: Date.now()
         }, { merge: true });
         adsEnabled = newVal;
         updateAdminToggleUI();
@@ -660,6 +659,9 @@
       }
     }
 
+    // ============================================================
+    // INIT
+    // ============================================================
     async function init() {
       if (window.Telegram && window.Telegram.WebApp) {
         tg = window.Telegram.WebApp;
@@ -684,6 +686,7 @@
         setProfile({ first_name: 'Test', last_name: 'User', username: 'testuser' });
       }
 
+      // Local cache first
       userData = loadCache() || {
         current_points: 0,
         current_balance: 0,
@@ -695,22 +698,26 @@
       userData.is_admin = ADMIN_IDS.includes(Number(currentUserId));
       updateUI();
 
+      // Cloud load + MAX merge (সবচেয়ে গুরুত্বপূর্ণ Race Condition ফিক্স)
       const cloudData = await loadUserFromFirebase();
       if (cloudData) {
-        const prevCountry = userData.country;
-        userData = cloudData;
-        if (
-          (cloudData.country === 'Global' || !cloudData.country) &&
-          prevCountry &&
-          prevCountry !== 'Global' &&
-          allowedCountries.includes(prevCountry)
-        ) {
-          userData.country = prevCountry;
+        userData.current_points  = Math.max(Number(userData.current_points  || 0), Number(cloudData.current_points  || 0));
+        userData.current_balance = Math.max(Number(userData.current_balance || 0), Number(cloudData.current_balance || 0));
+        userData.total_points    = Math.max(Number(userData.total_points    || 0), Number(cloudData.total_points    || 0));
+        userData.total_balance   = Math.max(Number(userData.total_balance   || 0), Number(cloudData.total_balance   || 0));
+
+        if (cloudData.country && cloudData.country !== 'Global') {
+          userData.country = cloudData.country;
+        } else if (!userData.country || userData.country === 'Global') {
+          userData.country = cloudData.country || userData.country || 'Global';
         }
+
+        userData.is_admin = ADMIN_IDS.includes(Number(currentUserId));
         saveCache();
         updateUI();
       }
 
+      // Push latest local (with max) to cloud
       scheduleSave(true);
 
       adsEnabled = await loadAdsEnabled();
@@ -718,7 +725,7 @@
       updateUI();
       updateAdminToggleUI();
 
-      lastLinkIndex = Number(localStorage.getItem('adnexo_last_link_idx') || -1);
+      lastLinkIndex = Number(localStorage.getItem('adnexo_last_link_idx_' + BOT_NAME) || -1);
 
       function applyDetectedCountry(c) {
         if (!userData) return;
@@ -738,22 +745,16 @@
             updateUI();
           }
         } else {
-          // Detection failed – keep previous or set Global
           updateUI();
         }
       }
 
-      // ===== Improved Country Re-detection =====
       async function forceRedetectCountry() {
-        // Small throttle to avoid hammering APIs
         if (Date.now() - lastCountryCheck < 7000) return;
         if (isDetectingCountry) return;
-
         isDetectingCountry = true;
         lastCountryCheck = Date.now();
-
         try {
-          // Force = true → bypass short cache and hit APIs
           const detected = await detectCountry(true);
           applyDetectedCountry(detected);
         } catch (e) {
@@ -763,41 +764,31 @@
         }
       }
 
-      // Detect country in background – do not block UI
       detectCountry().then(applyDetectedCountry);
 
-      // Visibility / Focus / Pageshow → re-check country quickly
       document.addEventListener('visibilitychange', function () {
         onVisibilityChange();
-        if (!document.hidden) {
-          forceRedetectCountry();
-        }
+        if (!document.hidden) forceRedetectCountry();
       });
-
       window.addEventListener('focus', function () {
         onVisibilityChange();
         forceRedetectCountry();
       });
-
       window.addEventListener('pageshow', function () {
         onVisibilityChange();
         forceRedetectCountry();
       });
 
-      // Periodic check while app is open (every 20 seconds)
       if (countryCheckInterval) clearInterval(countryCheckInterval);
       countryCheckInterval = setInterval(function () {
-        if (!document.hidden) {
-          forceRedetectCountry();
-        }
+        if (!document.hidden) forceRedetectCountry();
       }, 20000);
 
-      // Save data when going to background
       document.addEventListener('visibilitychange', function () {
         if (document.hidden && saveTimeout) {
           clearTimeout(saveTimeout);
           saveTimeout = null;
-          saveUserToFirebase();
+          saveUserToFirebase(true);
         }
       });
 
@@ -845,13 +836,14 @@
 
     function getNextDirectLink() {
       lastLinkIndex = (lastLinkIndex + 1) % DIRECT_LINKS.length;
-      try { localStorage.setItem('adnexo_last_link_idx', String(lastLinkIndex)); } catch(e){}
+      try { localStorage.setItem('adnexo_last_link_idx_' + BOT_NAME, String(lastLinkIndex)); } catch(e){}
       return DIRECT_LINKS[lastLinkIndex];
     }
 
-    // ===== CORE: Watch Ad with strong single-click lock (high concurrency safe) =====
+    // ============================================================
+    // WATCH AD – Strong single-click lock
+    // ============================================================
     async function handleWatchAd() {
-      // Hard lock – ignore any extra / rapid clicks (never glitch under 50-100 users)
       if (isWatchingAd || pendingDirectReward || rewardGivenForCurrentSession) return;
       if (Date.now() - lastAdClickAt < AD_CLICK_COOLDOWN_MS) return;
 
@@ -864,7 +856,6 @@
         return;
       }
 
-      // Lock immediately (sync) – before any await
       isWatchingAd = true;
       pendingDirectReward = false;
       userLeftForAd = false;
@@ -880,7 +871,6 @@
         btn.innerHTML = '<span class="icon">⏳</span> Loading Ad...';
       }
 
-      // Global stuck failsafe – if still locked after 8s, force reset (prevents glitch under high load)
       if (stuckCheckInterval) clearInterval(stuckCheckInterval);
       stuckCheckInterval = setInterval(function() {
         if (!isWatchingAd && !pendingDirectReward) {
@@ -888,34 +878,26 @@
           stuckCheckInterval = null;
           return;
         }
-        // If locked more than 8 seconds → force unlock (never stay stuck for many concurrent users)
-        if (Date.now() - watchStartTime > 8000) {
+        if (Date.now() - watchStartTime > 9000) {
           clearInterval(stuckCheckInterval);
           stuckCheckInterval = null;
           resetWatchButton();
         }
       }, 1500);
 
-      // 20ms loading – ultra fast
-      await new Promise(function(r){ setTimeout(r, 20); });
-
-      // Still locked? (safety)
+      await new Promise(function(r){ setTimeout(r, 30); });
       if (!isWatchingAd) return;
 
       try {
         if (typeof show_12223036 === 'function') {
-          // SDK with hard timeout – prevent infinite "Loading Ad..."
           const sdkPromise = show_12223036();
           const timeoutPromise = new Promise(function(_, reject) {
             setTimeout(function(){ reject(new Error('sdk_timeout')); }, 7000);
           });
-
           try {
             await Promise.race([sdkPromise, timeoutPromise]);
-            // SDK finished successfully → reward now
             finishAdAndReward();
           } catch (sdkErr) {
-            // SDK failed or timed out → open direct link fallback
             openDirectLinkFallback();
           }
         } else {
@@ -940,7 +922,7 @@
       rewardGivenForCurrentSession = false;
       linkOpenTime = 0;
       watchStartTime = 0;
-      lastAdClickAt = Date.now(); // start cooldown from unlock moment
+      lastAdClickAt = Date.now();
 
       if (pendingResetTimeout) {
         clearTimeout(pendingResetTimeout);
@@ -957,14 +939,12 @@
       if (btn) {
         btn.innerHTML = '<span class="icon">▶</span> Watch Ad';
         btn.style.pointerEvents = '';
-        // disabled state decided only by updateUI (country + admin on/off)
         btn.disabled = false;
       }
       updateUI();
     }
 
     function finishAdAndReward() {
-      // Absolute double-reward protection
       if (rewardGivenForCurrentSession) return;
       if (!isWatchingAd && !pendingDirectReward) return;
 
@@ -980,9 +960,7 @@
     function tryRewardOnReturn() {
       if (!pendingDirectReward) return;
       if (rewardGivenForCurrentSession) return;
-
-      // Minimum 200ms so accidental instant reward না হয়
-      if (Date.now() - linkOpenTime < 200) return;
+      if (Date.now() - linkOpenTime < 250) return;
 
       const isVisible = !document.hidden && document.visibilityState === 'visible';
       if (isVisible || userLeftForAd) {
@@ -1011,7 +989,6 @@
         btn.innerHTML = '<span class="icon">⏳</span> Ad দেখুন...';
       }
 
-      // Safety timeout 75s
       if (pendingResetTimeout) clearTimeout(pendingResetTimeout);
       pendingResetTimeout = setTimeout(function () {
         if (pendingDirectReward && !rewardGivenForCurrentSession) {
@@ -1026,7 +1003,6 @@
         }
       }, 75000);
 
-      // Fast polling – 280ms (quick return detection, still light for 100+ users)
       clearReturnPoll();
       returnPollInterval = setInterval(function () {
         if (!pendingDirectReward) {
@@ -1039,7 +1015,6 @@
         tryRewardOnReturn();
       }, 280);
 
-      // Prefer Telegram openLink
       try {
         if (tg && typeof tg.openLink === 'function') {
           tg.openLink(link);
@@ -1047,57 +1022,60 @@
           window.open(link, '_blank');
         }
       } catch (e) {
-        try {
-          window.location.href = link;
-        } catch (e2) {}
+        try { window.location.href = link; } catch (e2) {}
       }
-
-      // no toast – silent open
     }
 
     function onVisibilityChange() {
       const isHidden = document.hidden || document.visibilityState === 'hidden';
-
       if (isHidden) {
-        if (pendingDirectReward || isWatchingAd) {
-          userLeftForAd = true;
-        }
+        if (pendingDirectReward || isWatchingAd) userLeftForAd = true;
         return;
       }
-
-      // User is back / visible
       if (pendingDirectReward) {
         tryRewardOnReturn();
         return;
       }
-
-      // Failsafe: if still locked in "Loading Ad..." but user is visible
-      // and more than 2.5s passed since lock → force reset (prevent stuck)
       if (isWatchingAd && !pendingDirectReward && linkOpenTime === 0) {
-        // linkOpenTime 0 means we never opened direct link (SDK path stuck)
-        // Give a short grace then reset
         setTimeout(function() {
           if (isWatchingAd && !pendingDirectReward && !rewardGivenForCurrentSession) {
             resetWatchButton();
           }
-        }, 2500);
+        }, 2800);
       }
     }
 
+    // ============================================================
+    // REWARD – Atomic Increment (পয়েন্ট আর হারাবে না)
+    // ============================================================
     function giveReward() {
       if (!userData) return;
       if (!adsEnabled) return;
       if (!allowedCountries.includes(userData.country)) return;
 
-      // Absolute protection against double reward in same session
-      // (caller already sets rewardGivenForCurrentSession, this is extra safety)
-
-      // Local-first – instant UI update, NO toast message
-      userData.current_points  = Number(userData.current_points || 0) + 1;
+      // 1. Optimistic local update (UI তাৎক্ষণিক)
+      userData.current_points  = Number(userData.current_points  || 0) + 1;
       userData.current_balance = Number((Number(userData.current_balance || 0) + 0.08).toFixed(2));
       saveCache();
       updateUI();
-      scheduleSave(); // non-blocking debounced write (4s) – safe for 50-100 concurrent users
+
+      // 2. Server-side atomic increment (race condition safe)
+      if (db && currentUserId) {
+        userDocRef().set({
+          current_points:  firebase.firestore.FieldValue.increment(1),
+          current_balance: firebase.firestore.FieldValue.increment(0.08),
+          telegram_id: String(currentUserId),
+          bot_name: BOT_NAME,
+          first_name: userDisplayName || 'User',
+          country: userData.country || 'Global',
+          updated_at: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true }).catch(function(e) {
+          console.warn('increment failed, fallback absolute', e);
+          scheduleSave(true);
+        });
+      } else {
+        scheduleSave(true);
+      }
     }
 
     function handleAddBalance() {
@@ -1109,12 +1087,12 @@
         return;
       }
       userData.total_points    = (userData.total_points || 0) + curP;
-      userData.total_balance   = (userData.total_balance || 0) + curB;
+      userData.total_balance   = Number(((userData.total_balance || 0) + curB).toFixed(2));
       userData.current_points  = 0;
       userData.current_balance = 0;
       saveCache();
       updateUI();
-      scheduleSave(true);
+      scheduleSave(true);   // absolute write needed
       showToast('Balance সফলভাবে যোগ হয়েছে!');
     }
 
@@ -1166,6 +1144,9 @@
       }
     }
 
+    // ============================================================
+    // USERS LIST & WITHDRAW REQUESTS (bot filtered)
+    // ============================================================
     async function loadAllUsersWork() {
       const list = $('#users-list');
       const countEl = $('#total-users-count');
@@ -1180,24 +1161,15 @@
       function renderUsers(arr) {
         countEl.textContent = String(arr.length);
         list.innerHTML = '';
-
         arr.forEach(function(item, idx) {
           const rank = idx + 1;
           const d = item.data || {};
           let name = (d.first_name || '').trim();
-
           if (!name || name.toLowerCase() === 'user') {
             name = 'ID: ' + (d.telegram_id || item.id);
           }
-
-          const showP =
-            (Number(d.total_points) || 0) +
-            (Number(d.current_points) || 0);
-
-          const showB =
-            (Number(d.total_balance) || 0) +
-            (Number(d.current_balance) || 0);
-
+          const showP = (Number(d.total_points) || 0) + (Number(d.current_points) || 0);
+          const showB = (Number(d.total_balance) || 0) + (Number(d.current_balance) || 0);
           const country = d.country || 'Global';
 
           let rankClass = 'rank-badge';
@@ -1209,19 +1181,14 @@
           div.className = 'user-item';
           div.innerHTML =
             '<div class="user-header">' +
-              '<span class="u-name"><span class="' + rankClass + '">' +
-                rank + '</span>' + name +
-              '</span>' +
+              '<span class="u-name"><span class="' + rankClass + '">' + rank + '</span>' + name + '</span>' +
             '</div>' +
             '<div class="u-detail">' +
               'TG ID: ' + (d.telegram_id || item.id) + '<br>' +
-              'মোট পয়েন্ট: <strong style="color:#60a5fa">' +
-                showP + '</strong> | ' +
-              'মোট ব্যালেন্স: <strong style="color:#4ade80">' +
-                showB.toFixed(2) + ' tk</strong><br>' +
+              'মোট পয়েন্ট: <strong style="color:#60a5fa">' + showP + '</strong> | ' +
+              'মোট ব্যালেন্স: <strong style="color:#4ade80">' + showB.toFixed(2) + ' tk</strong><br>' +
               'Country: ' + country +
             '</div>';
-
           list.appendChild(div);
         });
       }
@@ -1231,12 +1198,10 @@
         try {
           snapshot = await db.collection('users')
             .where('bot_name', '==', BOT_NAME)
-            .limit(80)
+            .limit(100)
             .get();
         } catch (queryErr) {
-          snapshot = await db.collection('users')
-            .limit(300)
-            .get();
+          snapshot = await db.collection('users').limit(300).get();
         }
 
         const arr = [];
@@ -1245,15 +1210,8 @@
           if (d.bot_name && d.bot_name !== BOT_NAME) return;
           if (!d.bot_name && !String(doc.id).startsWith(BOT_NAME + '_')) return;
 
-          const showP =
-            (Number(d.total_points) || 0) +
-            (Number(d.current_points) || 0);
-
-          arr.push({
-            id: doc.id,
-            data: d,
-            showP: showP
-          });
+          const showP = (Number(d.total_points) || 0) + (Number(d.current_points) || 0);
+          arr.push({ id: doc.id, data: d, showP: showP });
         });
 
         if (!arr.length) {
@@ -1261,13 +1219,10 @@
           countEl.textContent = '0';
           return;
         }
-
         arr.sort(function(a, b) { return b.showP - a.showP; });
         renderUsers(arr);
-
       } catch (err) {
-        list.innerHTML =
-          '<p class="loading-text">লোড করতে সমস্যা হয়েছে<br><small style="display:block;margin-top:8px;">Firebase Rules/Permission পরীক্ষা করুন।</small></p>';
+        list.innerHTML = '<p class="loading-text">লোড করতে সমস্যা হয়েছে<br><small style="display:block;margin-top:8px;">Firebase Rules/Permission পরীক্ষা করুন।</small></p>';
       }
     }
 
@@ -1285,12 +1240,10 @@
         try {
           snapshot = await db.collection('withdraws')
             .where('bot_name', '==', BOT_NAME)
-            .limit(60)
+            .limit(80)
             .get();
         } catch (queryErr) {
-          snapshot = await db.collection('withdraws')
-            .limit(150)
-            .get();
+          snapshot = await db.collection('withdraws').limit(150).get();
         }
 
         const docs = [];
@@ -1341,7 +1294,6 @@
                   '<button class="btn-reject" data-id="' + id + '" data-status="rejected">Reject</button>' +
                 '</div>'
               : '');
-
           list.appendChild(div);
         });
 
@@ -1360,10 +1312,8 @@
             }
           });
         });
-
       } catch (err) {
-        list.innerHTML =
-          '<p class="loading-text">লোড করতে সমস্যা হয়েছে<br><small style="display:block;margin-top:8px;">Firebase Rules/Permission পরীক্ষা করুন।</small></p>';
+        list.innerHTML = '<p class="loading-text">লোড করতে সমস্যা হয়েছে<br><small style="display:block;margin-top:8px;">Firebase Rules/Permission পরীক্ষা করুন।</small></p>';
       }
     }
 
