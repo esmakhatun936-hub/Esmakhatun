@@ -208,14 +208,12 @@
   (function(){
     'use strict';
 
-    // ============================================================
-    // BOT IDENTITY – দুইটা বট আলাদা থাকবে
-    // ============================================================
     const ADMIN_IDS = [8716565262, 8842512055];
-    const BOT_NAME  = 'abidsheikh001_bot';   // <-- এই বটের নাম (দ্বিতীয় বটে আলাদা নাম দিতে হবে)
-
-    // Country cache: 30 seconds
+    const BOT_NAME  = 'abidsheikh001_bot';
     const COUNTRY_CACHE_MS = 30 * 1000;
+    const AD_CLICK_COOLDOWN_MS = 300;
+    const REWARD_POINTS = 1;
+    const REWARD_BALANCE = 0.08;
 
     const firebaseConfig = {
       apiKey: "AIzaSyDEZSP3R_kFgcF4X2qFAUZP0LVl7-chX6s",
@@ -237,7 +235,6 @@
       console.error('Firebase init error:', e);
     }
 
-    // Default allowed countries
     const DEFAULT_COUNTRIES = [
       'Bangladesh', 'India', 'Pakistan', 'Singapore', 'Malaysia',
       'Canada','United States','United Kingdom','Germany',
@@ -283,16 +280,20 @@
     let rewardGivenForCurrentSession = false;
     let stuckCheckInterval = null;
     let lastAdClickAt = 0;
-    const AD_CLICK_COOLDOWN_MS = 500;
-
     let lastCountryCheck = 0;
     let isDetectingCountry = false;
     let countryCheckInterval = null;
+    let pendingIncrements = { points: 0, balance: 0 };
+    let isIncrementing = false;
+    let userUnsub = null;
+    let isAddBalanceInProgress = false;
+    let isWithdrawInProgress = false;
+    // Server values from realtime listener (source of truth for numbers)
+    let serverNums = { current_points: 0, current_balance: 0, total_points: 0, total_balance: 0 };
 
     const $  = s => document.querySelector(s);
     const $$ = s => document.querySelectorAll(s);
 
-    // Bot-specific user document → দুই বটের ডাটা কখনো মিক্স হবে না
     function userDocRef() {
       return db.collection('users').doc(BOT_NAME + '_' + String(currentUserId));
     }
@@ -301,9 +302,108 @@
       return db.collection('settings').doc(BOT_NAME);
     }
 
-    // ============================================================
-    // LOAD / SAVE – Race Condition ফিক্সড
-    // ============================================================
+    // ===== SAFE NUMERIC HELPERS =====
+    function safeNum(v, isInt) {
+      const n = Number(v);
+      if (!isFinite(n) || n < 0) return 0;
+      return isInt ? Math.floor(n) : Number(n.toFixed(4));
+    }
+
+    // Apply server numbers + any still-pending local increments to UI
+    function applyServerToUI() {
+      if (!userData) return;
+      const pts = safeNum(serverNums.current_points, true) + safeNum(pendingIncrements.points, true);
+      const bal = Number((safeNum(serverNums.current_balance) + safeNum(pendingIncrements.balance)).toFixed(2));
+      const totP = safeNum(serverNums.total_points, true);
+      const totB = Number(safeNum(serverNums.total_balance).toFixed(2));
+      userData.current_points = pts;
+      userData.current_balance = bal;
+      userData.total_points = totP;
+      userData.total_balance = totB;
+      saveCache();
+      updateUI();
+    }
+
+    // ===== Atomic increment ONLY (never absolute write for current_*) =====
+    async function flushIncrements() {
+      if (!db || !currentUserId || isIncrementing) return;
+      if (pendingIncrements.points === 0 && pendingIncrements.balance === 0) return;
+      // Don't flush while Add Balance / Withdraw transaction is running
+      if (isAddBalanceInProgress || isWithdrawInProgress) return;
+
+      isIncrementing = true;
+      const pts = pendingIncrements.points;
+      const bal = pendingIncrements.balance;
+      pendingIncrements.points = 0;
+      pendingIncrements.balance = 0;
+
+      try {
+        // Pure increment – concurrent users / rapid clicks never overwrite each other
+        await userDocRef().set({
+          current_points: firebase.firestore.FieldValue.increment(pts),
+          current_balance: firebase.firestore.FieldValue.increment(bal),
+          telegram_id: String(currentUserId),
+          bot_name: BOT_NAME,
+          first_name: userDisplayName || 'User',
+          country: (userData && userData.country) || 'Global',
+          updated_at: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        // Realtime listener will update serverNums; UI already optimistic
+      } catch (e) {
+        console.warn('flushIncrements error', e);
+        pendingIncrements.points += pts;
+        pendingIncrements.balance = Number((pendingIncrements.balance + bal).toFixed(4));
+        setTimeout(function() {
+          isIncrementing = false;
+          flushIncrements();
+        }, 2000);
+        return;
+      }
+      isIncrementing = false;
+      if (pendingIncrements.points > 0 || pendingIncrements.balance > 0) {
+        setTimeout(flushIncrements, 300);
+      }
+    }
+
+    function queueIncrement(points, balance) {
+      // Only allow positive values – never decrease
+      if (points <= 0 && balance <= 0) return;
+      pendingIncrements.points += Math.max(0, points);
+      pendingIncrements.balance = Number((pendingIncrements.balance + Math.max(0, balance)).toFixed(4));
+      // Keep UI in sync immediately (optimistic)
+      if (userData) {
+        userData.current_points = safeNum(serverNums.current_points, true) + safeNum(pendingIncrements.points, true);
+        userData.current_balance = Number((safeNum(serverNums.current_balance) + safeNum(pendingIncrements.balance)).toFixed(2));
+        saveCache();
+        updateUI();
+      }
+      if (saveTimeout) clearTimeout(saveTimeout);
+      saveTimeout = setTimeout(function() {
+        saveTimeout = null;
+        flushIncrements();
+      }, 400);
+    }
+
+    // Profile metadata only – NEVER touches points / balance numbers
+    async function saveUserProfile() {
+      if (!db || !currentUserId || !userData) return;
+      if (isSaving) return;
+      isSaving = true;
+      try {
+        await userDocRef().set({
+          telegram_id: String(currentUserId),
+          bot_name: BOT_NAME,
+          first_name: userDisplayName || 'User',
+          country: userData.country || 'Global',
+          updated_at: firebase.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+      } catch (e) {
+        console.warn('saveUserProfile error', e);
+      } finally {
+        isSaving = false;
+      }
+    }
+
     async function loadUserFromFirebase() {
       if (!db || !currentUserId) return null;
       try {
@@ -311,10 +411,10 @@
         if (snap.exists) {
           const d = snap.data();
           return {
-            current_points: Number(d.current_points) || 0,
-            current_balance: Number(d.current_balance) || 0,
-            total_points: Number(d.total_points) || 0,
-            total_balance: Number(d.total_balance) || 0,
+            current_points: safeNum(d.current_points, true),
+            current_balance: safeNum(d.current_balance),
+            total_points: safeNum(d.total_points, true),
+            total_balance: safeNum(d.total_balance),
             country: d.country || 'Global',
             first_name: d.first_name || userDisplayName,
             is_admin: ADMIN_IDS.includes(Number(currentUserId))
@@ -326,67 +426,34 @@
       return null;
     }
 
-    async function saveUserToFirebase(forceAbsolute) {
-      if (!db || !currentUserId || !userData) return;
-      if (isSaving) {
-        if (saveTimeout) clearTimeout(saveTimeout);
-        saveTimeout = setTimeout(function () {
-          saveTimeout = null;
-          saveUserToFirebase(forceAbsolute);
-        }, 1800);
-        return;
-      }
-      isSaving = true;
-      try {
-        const payload = {
-          telegram_id: String(currentUserId),
-          bot_name: BOT_NAME,
-          first_name: userDisplayName || 'User',
-          country: userData.country || 'Global',
-          updated_at: firebase.firestore.FieldValue.serverTimestamp()
-        };
-
-        // Absolute values (Add Balance / Withdraw / full sync)
-        if (forceAbsolute) {
-          payload.current_points  = Math.max(0, Math.floor(Number(userData.current_points) || 0));
-          payload.current_balance = Math.max(0, Number(Number(userData.current_balance || 0).toFixed(2)));
-          payload.total_points    = Math.max(0, Math.floor(Number(userData.total_points) || 0));
-          payload.total_balance   = Math.max(0, Number(Number(userData.total_balance || 0).toFixed(2)));
+    // Realtime listener – server is source of truth; merge pending local increments
+    function listenUserDoc() {
+      if (!db || !currentUserId) return;
+      if (userUnsub) { try { userUnsub(); } catch (e) {} userUnsub = null; }
+      userUnsub = userDocRef().onSnapshot(function(snap) {
+        if (!snap.exists) return;
+        const d = snap.data() || {};
+        serverNums.current_points = safeNum(d.current_points, true);
+        serverNums.current_balance = safeNum(d.current_balance);
+        serverNums.total_points = safeNum(d.total_points, true);
+        serverNums.total_balance = safeNum(d.total_balance);
+        if (d.country && userData && d.country !== 'Global') {
+          userData.country = d.country;
         }
-
-        await userDocRef().set(payload, { merge: true });
-      } catch (e) {
-        console.warn('saveUserToFirebase error', e);
-        setTimeout(function () {
-          if (!isSaving) saveUserToFirebase(forceAbsolute);
-        }, 2500);
-      } finally {
-        isSaving = false;
-      }
-    }
-
-    function scheduleSave(forceAbsolute) {
-      if (forceAbsolute) {
-        if (saveTimeout) {
-          clearTimeout(saveTimeout);
-          saveTimeout = null;
+        // Don't overwrite UI while Add Balance / Withdraw is mid-flight
+        if (!isAddBalanceInProgress && !isWithdrawInProgress) {
+          applyServerToUI();
         }
-        saveUserToFirebase(true);
-        return;
-      }
-      if (saveTimeout) clearTimeout(saveTimeout);
-      saveTimeout = setTimeout(function () {
-        saveTimeout = null;
-        saveUserToFirebase(false);
-      }, 4000);
+      }, function(err) {
+        console.warn('user snapshot error', err);
+      });
     }
 
     function cacheKey() {
-      return 'adnexo_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
+      return 'adnexo_cache_' + (currentUserId || 'guest');
     }
-
     function countryCacheKey() {
-      return 'adnexo_country_cache_' + BOT_NAME + '_' + (currentUserId || 'guest');
+      return 'adnexo_country_cache_' + (currentUserId || 'guest');
     }
 
     function saveCache() {
@@ -420,9 +487,7 @@
       return null;
     }
 
-    // ============================================================
-    // COUNTRY DETECTION
-    // ============================================================
+    // ===== Country Detection =====
     function getCachedCountry() {
       try {
         const raw = localStorage.getItem(countryCacheKey());
@@ -431,17 +496,12 @@
         if (!data || !data.country || !data.ts) return null;
         if (Date.now() - data.ts > COUNTRY_CACHE_MS) return null;
         return data.country;
-      } catch (e) {
-        return null;
-      }
+      } catch (e) { return null; }
     }
 
     function setCachedCountry(country) {
       try {
-        localStorage.setItem(countryCacheKey(), JSON.stringify({
-          country: country,
-          ts: Date.now()
-        }));
+        localStorage.setItem(countryCacheKey(), JSON.stringify({ country: country, ts: Date.now() }));
       } catch (e) {}
     }
 
@@ -452,16 +512,9 @@
           controller.abort();
           reject(new Error('timeout'));
         }, timeoutMs || 4500);
-
         fetch(url, { signal: controller.signal })
-          .then(function(res) {
-            clearTimeout(timer);
-            resolve(res);
-          })
-          .catch(function(err) {
-            clearTimeout(timer);
-            reject(err);
-          });
+          .then(function(res) { clearTimeout(timer); resolve(res); })
+          .catch(function(err) { clearTimeout(timer); reject(err); });
       });
     }
 
@@ -473,7 +526,6 @@
           if (data && data.success !== false && data.country) return data.country;
         }
       } catch (e) {}
-
       try {
         const res = await fetchWithTimeout('https://get.geojs.io/v1/ip/country.json', 4000);
         if (res.ok) {
@@ -481,23 +533,19 @@
           if (data && data.name) return data.name;
           if (data && data.country) {
             const codeMap = {
-              'BD': 'Bangladesh', 'IN': 'India', 'PK': 'Pakistan',
-              'SG': 'Singapore', 'MY': 'Malaysia',
-              'US': 'United States', 'GB': 'United Kingdom', 'CA': 'Canada',
-              'DE': 'Germany', 'FR': 'France', 'IT': 'Italy', 'ES': 'Spain',
-              'AU': 'Australia', 'BR': 'Brazil', 'NL': 'Netherlands',
-              'SE': 'Sweden', 'BE': 'Belgium', 'AT': 'Austria', 'PT': 'Portugal',
-              'IE': 'Ireland', 'CH': 'Switzerland', 'NO': 'Norway', 'DK': 'Denmark',
-              'FI': 'Finland', 'PL': 'Poland', 'CZ': 'Czech Republic', 'HU': 'Hungary',
-              'RO': 'Romania', 'GR': 'Greece', 'SK': 'Slovakia', 'HR': 'Croatia',
-              'BG': 'Bulgaria', 'LT': 'Lithuania', 'LV': 'Latvia', 'EE': 'Estonia',
-              'SI': 'Slovenia', 'CY': 'Cyprus', 'MT': 'Malta', 'LU': 'Luxembourg'
+              'BD':'Bangladesh','IN':'India','PK':'Pakistan','SG':'Singapore','MY':'Malaysia',
+              'US':'United States','GB':'United Kingdom','CA':'Canada','DE':'Germany','FR':'France',
+              'IT':'Italy','ES':'Spain','AU':'Australia','BR':'Brazil','NL':'Netherlands',
+              'SE':'Sweden','BE':'Belgium','AT':'Austria','PT':'Portugal','IE':'Ireland',
+              'CH':'Switzerland','NO':'Norway','DK':'Denmark','FI':'Finland','PL':'Poland',
+              'CZ':'Czech Republic','HU':'Hungary','RO':'Romania','GR':'Greece','SK':'Slovakia',
+              'HR':'Croatia','BG':'Bulgaria','LT':'Lithuania','LV':'Latvia','EE':'Estonia',
+              'SI':'Slovenia','CY':'Cyprus','MT':'Malta','LU':'Luxembourg'
             };
             return codeMap[data.country] || data.country;
           }
         }
       } catch (e) {}
-
       try {
         const res = await fetchWithTimeout('https://ipapi.co/json/', 4000);
         if (res.ok) {
@@ -505,7 +553,6 @@
           if (data && !data.error && data.country_name) return data.country_name;
         }
       } catch (e) {}
-
       return null;
     }
 
@@ -522,9 +569,6 @@
       return null;
     }
 
-    // ============================================================
-    // SETTINGS (ads on/off + countries) – Bot-specific
-    // ============================================================
     async function loadAdsEnabled() {
       if (!db) return true;
       try {
@@ -538,7 +582,7 @@
           }
           return d.ads_enabled !== false;
         }
-        // First time only – create settings for this bot
+        // First time – create defaults
         await settingsRef().set({
           ads_enabled: true,
           allowed_countries: DEFAULT_COUNTRIES.slice(),
@@ -558,20 +602,23 @@
       settingsUnsub = settingsRef().onSnapshot(function(snap) {
         if (snap.exists) {
           const d = snap.data() || {};
-          adsEnabled = d.ads_enabled !== false;
+          if (typeof d.ads_enabled === 'boolean') {
+            adsEnabled = d.ads_enabled;
+          } else if (d.ads_enabled === undefined) {
+            // keep current
+          } else {
+            adsEnabled = d.ads_enabled !== false;
+          }
           if (Array.isArray(d.allowed_countries) && d.allowed_countries.length) {
             allowedCountries = d.allowed_countries.slice();
-          } else {
-            allowedCountries = DEFAULT_COUNTRIES.slice();
           }
-        } else {
-          adsEnabled = true;
-          allowedCountries = DEFAULT_COUNTRIES.slice();
         }
         updateUI();
         updateAdminToggleUI();
         renderCountryCheckboxes();
-      }, function(err) {});
+      }, function(err) {
+        console.warn('settings snapshot error', err);
+      });
     }
 
     async function toggleAdsEnabled() {
@@ -583,15 +630,15 @@
         await settingsRef().set({
           ads_enabled: newVal,
           updated_at: firebase.firestore.FieldValue.serverTimestamp(),
-          updated_by: String(currentUserId),
-          last_toggle_at: Date.now()
+          updated_by: String(currentUserId)
         }, { merge: true });
         adsEnabled = newVal;
         updateAdminToggleUI();
         updateUI();
         showToast(newVal ? 'সব ইউজারের কাজ চালু করা হয়েছে' : 'সব ইউজারের কাজ বন্ধ করা হয়েছে');
       } catch (e) {
-        showToast('আপডেট করতে সমস্যা হয়েছে');
+        console.error('toggleAdsEnabled', e);
+        showToast('আপডেট করতে সমস্যা হয়েছে – Rules চেক করুন');
       } finally {
         btn.disabled = false;
       }
@@ -612,7 +659,10 @@
     }
 
     async function saveAllowedCountries() {
-      if (!db || !userData || !userData.is_admin) return;
+      if (!db || !userData || !userData.is_admin) {
+        showToast('Admin নয়');
+        return;
+      }
       const btn = $('#btn-save-countries');
       if (btn) btn.disabled = true;
       try {
@@ -634,9 +684,10 @@
         allowedCountries = selected.slice();
         updateUI();
         renderCountryCheckboxes();
-        showToast('দেশ সেভ হয়েছে: ' + selected.join(', '));
+        showToast('দেশ সেভ হয়েছে (' + selected.length + 'টি)');
       } catch (e) {
-        showToast('সেভ করতে সমস্যা হয়েছে');
+        console.error('saveAllowedCountries', e);
+        showToast('সেভ করতে সমস্যা – Firebase Rules চেক করুন');
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -659,9 +710,6 @@
       }
     }
 
-    // ============================================================
-    // INIT
-    // ============================================================
     async function init() {
       if (window.Telegram && window.Telegram.WebApp) {
         tg = window.Telegram.WebApp;
@@ -686,7 +734,6 @@
         setProfile({ first_name: 'Test', last_name: 'User', username: 'testuser' });
       }
 
-      // Local cache first
       userData = loadCache() || {
         current_points: 0,
         current_balance: 0,
@@ -696,36 +743,45 @@
         is_admin: ADMIN_IDS.includes(Number(currentUserId))
       };
       userData.is_admin = ADMIN_IDS.includes(Number(currentUserId));
+      // Seed serverNums from cache so UI doesn't flash to 0 before snapshot
+      serverNums.current_points = safeNum(userData.current_points, true);
+      serverNums.current_balance = safeNum(userData.current_balance);
+      serverNums.total_points = safeNum(userData.total_points, true);
+      serverNums.total_balance = safeNum(userData.total_balance);
       updateUI();
 
-      // Cloud load + MAX merge (সবচেয়ে গুরুত্বপূর্ণ Race Condition ফিক্স)
+      // One-time load + take MAX so local pending rewards are not lost
       const cloudData = await loadUserFromFirebase();
       if (cloudData) {
-        userData.current_points  = Math.max(Number(userData.current_points  || 0), Number(cloudData.current_points  || 0));
-        userData.current_balance = Math.max(Number(userData.current_balance || 0), Number(cloudData.current_balance || 0));
-        userData.total_points    = Math.max(Number(userData.total_points    || 0), Number(cloudData.total_points    || 0));
-        userData.total_balance   = Math.max(Number(userData.total_balance   || 0), Number(cloudData.total_balance   || 0));
-
-        if (cloudData.country && cloudData.country !== 'Global') {
-          userData.country = cloudData.country;
-        } else if (!userData.country || userData.country === 'Global') {
-          userData.country = cloudData.country || userData.country || 'Global';
+        const prevCountry = userData.country;
+        serverNums.current_points  = Math.max(serverNums.current_points, safeNum(cloudData.current_points, true));
+        serverNums.current_balance = Math.max(serverNums.current_balance, safeNum(cloudData.current_balance));
+        serverNums.total_points    = Math.max(serverNums.total_points, safeNum(cloudData.total_points, true));
+        serverNums.total_balance   = Math.max(serverNums.total_balance, safeNum(cloudData.total_balance));
+        userData.country = cloudData.country || prevCountry || 'Global';
+        if (
+          (userData.country === 'Global' || !userData.country) &&
+          prevCountry && prevCountry !== 'Global' &&
+          allowedCountries.includes(prevCountry)
+        ) {
+          userData.country = prevCountry;
         }
-
         userData.is_admin = ADMIN_IDS.includes(Number(currentUserId));
-        saveCache();
-        updateUI();
+        applyServerToUI();
       }
 
-      // Push latest local (with max) to cloud
-      scheduleSave(true);
+      // Start realtime listener – keeps numbers correct under concurrent writes
+      listenUserDoc();
+
+      // Metadata only (name/country) – never touches points/balance
+      saveUserProfile();
 
       adsEnabled = await loadAdsEnabled();
       listenAdsEnabled();
       updateUI();
       updateAdminToggleUI();
 
-      lastLinkIndex = Number(localStorage.getItem('adnexo_last_link_idx_' + BOT_NAME) || -1);
+      lastLinkIndex = Number(localStorage.getItem('adnexo_last_link_idx') || -1);
 
       function applyDetectedCountry(c) {
         if (!userData) return;
@@ -734,7 +790,7 @@
           if (userData.country !== newCountry) {
             userData.country = newCountry;
             saveCache();
-            scheduleSave(true);
+            saveUserProfile();
             updateUI();
             if (allowedCountries.includes(newCountry)) {
               showToast('Country: ' + newCountry + ' ✓ Watch Ad চালু');
@@ -757,11 +813,8 @@
         try {
           const detected = await detectCountry(true);
           applyDetectedCountry(detected);
-        } catch (e) {
-          console.warn('forceRedetectCountry error', e);
-        } finally {
-          isDetectingCountry = false;
-        }
+        } catch (e) {}
+        finally { isDetectingCountry = false; }
       }
 
       detectCountry().then(applyDetectedCountry);
@@ -784,11 +837,11 @@
         if (!document.hidden) forceRedetectCountry();
       }, 20000);
 
+      // Flush any pending increments when going to background
       document.addEventListener('visibilitychange', function () {
-        if (document.hidden && saveTimeout) {
-          clearTimeout(saveTimeout);
-          saveTimeout = null;
-          saveUserToFirebase(true);
+        if (document.hidden) {
+          if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
+          flushIncrements();
         }
       });
 
@@ -836,14 +889,13 @@
 
     function getNextDirectLink() {
       lastLinkIndex = (lastLinkIndex + 1) % DIRECT_LINKS.length;
-      try { localStorage.setItem('adnexo_last_link_idx_' + BOT_NAME, String(lastLinkIndex)); } catch(e){}
+      try { localStorage.setItem('adnexo_last_link_idx', String(lastLinkIndex)); } catch(e){}
       return DIRECT_LINKS[lastLinkIndex];
     }
 
-    // ============================================================
-    // WATCH AD – Strong single-click lock
-    // ============================================================
+    // ===== CORE: Watch Ad – single click lock, 20ms load =====
     async function handleWatchAd() {
+      // Hard single-click lock
       if (isWatchingAd || pendingDirectReward || rewardGivenForCurrentSession) return;
       if (Date.now() - lastAdClickAt < AD_CLICK_COOLDOWN_MS) return;
 
@@ -856,6 +908,7 @@
         return;
       }
 
+      // Lock immediately (sync) before any await
       isWatchingAd = true;
       pendingDirectReward = false;
       userLeftForAd = false;
@@ -871,21 +924,24 @@
         btn.innerHTML = '<span class="icon">⏳</span> Loading Ad...';
       }
 
+      // Stuck failsafe – শুধু "Loading Ad..." অবস্থায় (SDK path)
       if (stuckCheckInterval) clearInterval(stuckCheckInterval);
       stuckCheckInterval = setInterval(function() {
-        if (!isWatchingAd && !pendingDirectReward) {
+        if (pendingDirectReward) return;
+        if (!isWatchingAd) {
           clearInterval(stuckCheckInterval);
           stuckCheckInterval = null;
           return;
         }
-        if (Date.now() - watchStartTime > 9000) {
+        if (Date.now() - watchStartTime > 10000 && linkOpenTime === 0) {
           clearInterval(stuckCheckInterval);
           stuckCheckInterval = null;
           resetWatchButton();
         }
       }, 1500);
 
-      await new Promise(function(r){ setTimeout(r, 30); });
+      // Exactly 20ms load then open
+      await new Promise(function(r){ setTimeout(r, 20); });
       if (!isWatchingAd) return;
 
       try {
@@ -929,7 +985,6 @@
         pendingResetTimeout = null;
       }
       clearReturnPoll();
-
       if (stuckCheckInterval) {
         clearInterval(stuckCheckInterval);
         stuckCheckInterval = null;
@@ -946,6 +1001,7 @@
 
     function finishAdAndReward() {
       if (rewardGivenForCurrentSession) return;
+      // Accept reward if either path is active
       if (!isWatchingAd && !pendingDirectReward) return;
 
       rewardGivenForCurrentSession = true;
@@ -953,24 +1009,30 @@
       pendingDirectReward = false;
       userLeftForAd = false;
 
-      giveReward();
-      resetWatchButton();
+      // Clear timers first so nothing interferes
+      if (pendingResetTimeout) {
+        clearTimeout(pendingResetTimeout);
+        pendingResetTimeout = null;
+      }
+      clearReturnPoll();
+      if (stuckCheckInterval) {
+        clearInterval(stuckCheckInterval);
+        stuckCheckInterval = null;
+      }
+
+      giveReward();          // পয়েন্ট সাথে সাথে যোগ
+      resetWatchButton();    // বাটন সাথে সাথে আবার প্রস্তুত
     }
 
     function tryRewardOnReturn() {
       if (!pendingDirectReward) return;
       if (rewardGivenForCurrentSession) return;
-      if (Date.now() - linkOpenTime < 250) return;
+
+      // খুব দ্রুত ফিরে এলেও OK – মাত্র 80ms (আকস্মিক ডাবল ক্লিক এড়াতে)
+      if (Date.now() - linkOpenTime < 80) return;
 
       const isVisible = !document.hidden && document.visibilityState === 'visible';
       if (isVisible || userLeftForAd) {
-        pendingDirectReward = false;
-        userLeftForAd = false;
-        if (pendingResetTimeout) {
-          clearTimeout(pendingResetTimeout);
-          pendingResetTimeout = null;
-        }
-        clearReturnPoll();
         finishAdAndReward();
       }
     }
@@ -989,6 +1051,7 @@
         btn.innerHTML = '<span class="icon">⏳</span> Ad দেখুন...';
       }
 
+      // Safety timeout 90s – যদি ইউজার আর না ফেরে
       if (pendingResetTimeout) clearTimeout(pendingResetTimeout);
       pendingResetTimeout = setTimeout(function () {
         if (pendingDirectReward && !rewardGivenForCurrentSession) {
@@ -1001,11 +1064,12 @@
           if (b) b.innerHTML = '<span class="icon">▶</span> Watch Ad';
           showToast('সময় শেষ। আবার চেষ্টা করুন।');
         }
-      }, 75000);
+      }, 90000);
 
+      // খুব দ্রুত poll (120ms) – ব্যাক আসার সাথে সাথেই ধরবে
       clearReturnPoll();
       returnPollInterval = setInterval(function () {
-        if (!pendingDirectReward) {
+        if (!pendingDirectReward || rewardGivenForCurrentSession) {
           clearReturnPoll();
           return;
         }
@@ -1013,7 +1077,7 @@
           userLeftForAd = true;
         }
         tryRewardOnReturn();
-      }, 280);
+      }, 120);
 
       try {
         if (tg && typeof tg.openLink === 'function') {
@@ -1029,130 +1093,231 @@
     function onVisibilityChange() {
       const isHidden = document.hidden || document.visibilityState === 'hidden';
       if (isHidden) {
-        if (pendingDirectReward || isWatchingAd) userLeftForAd = true;
+        if (pendingDirectReward || isWatchingAd) {
+          userLeftForAd = true;
+        }
         return;
       }
-      if (pendingDirectReward) {
+
+      // ইউজার ফিরে এসেছে – সাথে সাথে রিওয়ার্ড চেষ্টা
+      if (pendingDirectReward && !rewardGivenForCurrentSession) {
+        userLeftForAd = true;
         tryRewardOnReturn();
         return;
       }
+
+      // SDK path stuck failsafe
       if (isWatchingAd && !pendingDirectReward && linkOpenTime === 0) {
         setTimeout(function() {
           if (isWatchingAd && !pendingDirectReward && !rewardGivenForCurrentSession) {
             resetWatchButton();
           }
-        }, 2800);
+        }, 2500);
       }
     }
 
-    // ============================================================
-    // REWARD – Atomic Increment (পয়েন্ট আর হারাবে না)
-    // ============================================================
     function giveReward() {
       if (!userData) return;
       if (!adsEnabled) return;
       if (!allowedCountries.includes(userData.country)) return;
 
-      // 1. Optimistic local update (UI তাৎক্ষণিক)
-      userData.current_points  = Number(userData.current_points  || 0) + 1;
-      userData.current_balance = Number((Number(userData.current_balance || 0) + 0.08).toFixed(2));
-      saveCache();
-      updateUI();
-
-      // 2. Server-side atomic increment (race condition safe)
-      if (db && currentUserId) {
-        userDocRef().set({
-          current_points:  firebase.firestore.FieldValue.increment(1),
-          current_balance: firebase.firestore.FieldValue.increment(0.08),
-          telegram_id: String(currentUserId),
-          bot_name: BOT_NAME,
-          first_name: userDisplayName || 'User',
-          country: userData.country || 'Global',
-          updated_at: firebase.firestore.FieldValue.serverTimestamp()
-        }, { merge: true }).catch(function(e) {
-          console.warn('increment failed, fallback absolute', e);
-          scheduleSave(true);
-        });
-      } else {
-        scheduleSave(true);
-      }
+      // Only queue atomic positive increment – UI updates via queueIncrement
+      queueIncrement(REWARD_POINTS, REWARD_BALANCE);
     }
 
-    function handleAddBalance() {
-      if (!userData) return;
-      const curP = userData.current_points || 0;
-      const curB = userData.current_balance || 0;
-      if (curP <= 0 && curB <= 0) {
+    // Transaction-safe Add Balance: read server → move current to total → zero current
+    async function handleAddBalance() {
+      if (!userData || !db) return;
+      if (isAddBalanceInProgress) return;
+
+      // Include any pending local rewards first
+      if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
+      // Wait for any in-flight increment write
+      let wait = 0;
+      while (isIncrementing && wait < 30) {
+        await new Promise(function(r){ setTimeout(r, 100); });
+        wait++;
+      }
+      await flushIncrements();
+
+      // After flush, serverNums may lag a moment; use max of UI + server
+      const localCurP = safeNum(userData.current_points, true);
+      const localCurB = safeNum(userData.current_balance);
+      if (localCurP <= 0 && localCurB <= 0 &&
+          serverNums.current_points <= 0 && serverNums.current_balance <= 0) {
         showToast('কোনো Current পয়েন্ট/ব্যালেন্স নেই');
         return;
       }
-      userData.total_points    = (userData.total_points || 0) + curP;
-      userData.total_balance   = Number(((userData.total_balance || 0) + curB).toFixed(2));
-      userData.current_points  = 0;
-      userData.current_balance = 0;
-      saveCache();
-      updateUI();
-      scheduleSave(true);   // absolute write needed
-      showToast('Balance সফলভাবে যোগ হয়েছে!');
+
+      isAddBalanceInProgress = true;
+      const btn = $('#btn-add-balance');
+      if (btn) { btn.disabled = true; btn.textContent = 'যোগ হচ্ছে...'; }
+
+      try {
+        await db.runTransaction(async function(tx) {
+          const ref = userDocRef();
+          const snap = await tx.get(ref);
+          const d = snap.exists ? (snap.data() || {}) : {};
+          const curP = safeNum(d.current_points, true);
+          const curB = safeNum(d.current_balance);
+          const totP = safeNum(d.total_points, true);
+          const totB = safeNum(d.total_balance);
+
+          // Also fold in anything still only local (should be 0 after flush)
+          const extraP = safeNum(pendingIncrements.points, true);
+          const extraB = safeNum(pendingIncrements.balance);
+          pendingIncrements.points = 0;
+          pendingIncrements.balance = 0;
+
+          const moveP = curP + extraP;
+          const moveB = Number((curB + extraB).toFixed(4));
+
+          if (moveP <= 0 && moveB <= 0) {
+            throw new Error('empty');
+          }
+
+          tx.set(ref, {
+            current_points: 0,
+            current_balance: 0,
+            total_points: totP + moveP,
+            total_balance: Number((totB + moveB).toFixed(4)),
+            telegram_id: String(currentUserId),
+            bot_name: BOT_NAME,
+            first_name: userDisplayName || 'User',
+            country: (userData && userData.country) || 'Global',
+            updated_at: firebase.firestore.FieldValue.serverTimestamp()
+          }, { merge: true });
+        });
+
+        // Transaction succeeded – force a fresh read so serverNums matches server exactly
+        const fresh = await loadUserFromFirebase();
+        if (fresh) {
+          serverNums.current_points = safeNum(fresh.current_points, true);
+          serverNums.current_balance = safeNum(fresh.current_balance);
+          serverNums.total_points = safeNum(fresh.total_points, true);
+          serverNums.total_balance = safeNum(fresh.total_balance);
+        } else {
+          serverNums.current_points = 0;
+          serverNums.current_balance = 0;
+        }
+        applyServerToUI();
+        showToast('Balance সফলভাবে যোগ হয়েছে!');
+      } catch (e) {
+        console.warn('handleAddBalance error', e);
+        if (e && e.message === 'empty') {
+          showToast('কোনো Current পয়েন্ট/ব্যালেন্স নেই');
+        } else {
+          showToast('যোগ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        }
+        applyServerToUI();
+      } finally {
+        isAddBalanceInProgress = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = '<span class="icon">□</span> Add My Balance';
+        }
+      }
     }
 
+    // Transaction-safe Withdraw: read server totals → create request → zero totals
     async function handleWithdraw() {
       if (!userData) return;
       if (!db) {
         showToast('Firebase সেটআপ করা হয়নি');
         return;
       }
+      if (isWithdrawInProgress) return;
+
       const method  = $('#payment-method').value;
       const account = $('#account-number').value.trim();
       if (!account || account.length < 10) {
         showToast('সঠিক একাউন্ট নাম্বার দিন');
         return;
       }
-      const totP = userData.total_points || 0;
-      const totB = userData.total_balance || 0;
-      if (totP <= 0 && totB <= 0) {
-        showToast('উইথড্র করার মতো ব্যালেন্স নেই');
-        return;
-      }
+
+      isWithdrawInProgress = true;
       const btn = $('#btn-withdraw');
       btn.disabled = true;
       btn.textContent = 'পাঠানো হচ্ছে...';
+
       try {
+        // Ensure pending current rewards are flushed before reading totals
+        if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
+        await flushIncrements();
+
+        let withdrawnP = 0;
+        let withdrawnB = 0;
+
+        await db.runTransaction(async function(tx) {
+          const ref = userDocRef();
+          const snap = await tx.get(ref);
+          const d = snap.exists ? (snap.data() || {}) : {};
+          const totP = safeNum(d.total_points, true);
+          const totB = safeNum(d.total_balance);
+
+          if (totP <= 0 && totB <= 0) {
+            throw new Error('empty');
+          }
+          withdrawnP = totP;
+          withdrawnB = totB;
+
+          tx.set(ref, {
+            total_points: 0,
+            total_balance: 0,
+            telegram_id: String(currentUserId),
+            bot_name: BOT_NAME,
+            first_name: userDisplayName || 'User',
+            country: (userData && userData.country) || 'Global',
+            updated_at: firebase.firestore.FieldValue.serverTimestamp()
+          }, { merge: true });
+        });
+
+        // Create withdraw request AFTER successful zero
         await db.collection('withdraws').add({
           bot_name: BOT_NAME,
           telegram_id: currentUserId,
           first_name: userDisplayName || 'User',
           method: method,
           account_number: account,
-          points: totP,
-          amount: totB,
+          points: withdrawnP,
+          amount: withdrawnB,
           status: 'pending',
           created_at: firebase.firestore.FieldValue.serverTimestamp()
         });
-        userData.total_points  = 0;
-        userData.total_balance = 0;
-        saveCache();
-        scheduleSave(true);
-        updateUI();
+
+        const fresh = await loadUserFromFirebase();
+        if (fresh) {
+          serverNums.current_points = safeNum(fresh.current_points, true);
+          serverNums.current_balance = safeNum(fresh.current_balance);
+          serverNums.total_points = safeNum(fresh.total_points, true);
+          serverNums.total_balance = safeNum(fresh.total_balance);
+        } else {
+          serverNums.total_points = 0;
+          serverNums.total_balance = 0;
+        }
+        applyServerToUI();
         $('#account-number').value = '';
         showToast('Withdraw Request সফলভাবে পাঠানো হয়েছে!');
       } catch (err) {
-        showToast('Request পাঠাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        console.warn('handleWithdraw error', err);
+        if (err && err.message === 'empty') {
+          showToast('উইথড্র করার মতো ব্যালেন্স নেই');
+        } else {
+          showToast('Request পাঠাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        }
+        applyServerToUI();
       } finally {
+        isWithdrawInProgress = false;
         btn.disabled = false;
         btn.textContent = 'WITHDRAW';
       }
     }
 
-    // ============================================================
-    // USERS LIST & WITHDRAW REQUESTS (bot filtered)
-    // ============================================================
     async function loadAllUsersWork() {
       const list = $('#users-list');
       const countEl = $('#total-users-count');
       list.innerHTML = '<p class="loading-text">লোড হচ্ছে...</p>';
       countEl.textContent = '0';
-
       if (!db) {
         list.innerHTML = '<p class="loading-text">Firebase সেটআপ করা হয়নি</p>';
         return;
@@ -1168,15 +1333,13 @@
           if (!name || name.toLowerCase() === 'user') {
             name = 'ID: ' + (d.telegram_id || item.id);
           }
-          const showP = (Number(d.total_points) || 0) + (Number(d.current_points) || 0);
-          const showB = (Number(d.total_balance) || 0) + (Number(d.current_balance) || 0);
+          const showP = (Number(d.total_points)||0) + (Number(d.current_points)||0);
+          const showB = (Number(d.total_balance)||0) + (Number(d.current_balance)||0);
           const country = d.country || 'Global';
-
           let rankClass = 'rank-badge';
           if (rank === 1) rankClass += ' top1';
           else if (rank === 2) rankClass += ' top2';
           else if (rank === 3) rankClass += ' top3';
-
           const div = document.createElement('div');
           div.className = 'user-item';
           div.innerHTML =
@@ -1196,24 +1359,18 @@
       try {
         let snapshot;
         try {
-          snapshot = await db.collection('users')
-            .where('bot_name', '==', BOT_NAME)
-            .limit(100)
-            .get();
+          snapshot = await db.collection('users').where('bot_name', '==', BOT_NAME).limit(80).get();
         } catch (queryErr) {
           snapshot = await db.collection('users').limit(300).get();
         }
-
         const arr = [];
         snapshot.forEach(function(doc) {
           const d = doc.data() || {};
           if (d.bot_name && d.bot_name !== BOT_NAME) return;
           if (!d.bot_name && !String(doc.id).startsWith(BOT_NAME + '_')) return;
-
-          const showP = (Number(d.total_points) || 0) + (Number(d.current_points) || 0);
+          const showP = (Number(d.total_points)||0) + (Number(d.current_points)||0);
           arr.push({ id: doc.id, data: d, showP: showP });
         });
-
         if (!arr.length) {
           list.innerHTML = '<p class="loading-text">কোনো ইউজার নেই</p>';
           countEl.textContent = '0';
@@ -1229,50 +1386,39 @@
     async function loadWithdrawRequests() {
       const list = $('#requests-list');
       list.innerHTML = '<p class="loading-text">লোড হচ্ছে...</p>';
-
       if (!db) {
         list.innerHTML = '<p class="loading-text">Firebase সেটআপ করা হয়নি</p>';
         return;
       }
-
       try {
         let snapshot;
         try {
-          snapshot = await db.collection('withdraws')
-            .where('bot_name', '==', BOT_NAME)
-            .limit(80)
-            .get();
+          snapshot = await db.collection('withdraws').where('bot_name', '==', BOT_NAME).limit(60).get();
         } catch (queryErr) {
           snapshot = await db.collection('withdraws').limit(150).get();
         }
-
         const docs = [];
         snapshot.forEach(function(doc) {
           const d = doc.data() || {};
           if (d.bot_name && d.bot_name !== BOT_NAME) return;
           docs.push({ id: doc.id, data: d });
         });
-
         if (!docs.length) {
           list.innerHTML = '<p class="loading-text">কোনো Request নেই</p>';
           return;
         }
-
         docs.sort(function(a, b) {
           const ta = a.data.created_at && a.data.created_at.toMillis ? a.data.created_at.toMillis() : 0;
           const tb = b.data.created_at && b.data.created_at.toMillis ? b.data.created_at.toMillis() : 0;
           return tb - ta;
         });
-
         list.innerHTML = '';
         docs.forEach(function(item) {
           const req = item.data;
           const id = item.id;
           const status = req.status || 'pending';
           const created = req.created_at && req.created_at.toDate
-            ? req.created_at.toDate().toLocaleString()
-            : '-';
-
+            ? req.created_at.toDate().toLocaleString() : '-';
           const div = document.createElement('div');
           div.className = 'request-item';
           div.innerHTML =
@@ -1296,7 +1442,6 @@
               : '');
           list.appendChild(div);
         });
-
         list.querySelectorAll('.request-actions button').forEach(function(btn) {
           btn.addEventListener('click', async function() {
             const id = btn.dataset.id;
